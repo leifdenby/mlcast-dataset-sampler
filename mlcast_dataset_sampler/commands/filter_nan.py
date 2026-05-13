@@ -201,7 +201,7 @@ def _process_chunk(
         valid_starts_gap: Valid starting time indices without gaps.
 
     Returns:
-        Tuple of (t_indices, y_indices, x_indices).
+        Tuple of (t_indices, x_indices, y_indices).
     """
     start_t, end_t = time_range
 
