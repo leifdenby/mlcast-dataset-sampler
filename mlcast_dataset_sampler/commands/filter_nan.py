@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 import xarray as xr
-import zarr
 from loguru import logger
 from tqdm import tqdm
 
@@ -158,9 +157,9 @@ def _datacube_nan_count(
     """Compute the number of NaN in each datacube within a chunk.
 
     Args:
-        chunk: Data chunk of shape (T, X, Y).
-        deltas: Window sizes (Dt, w, h).
-        dim_lengths: Chunk dimensions (T, X, Y).
+        chunk: Data chunk of shape (T, Y, X).
+        deltas: Window sizes (Dt, h, w) — time depth, height, width.
+        dim_lengths: Chunk dimensions (T, Y, X).
 
     Returns:
         Array of NaN counts for each possible datacube position.
@@ -170,17 +169,18 @@ def _datacube_nan_count(
     # Number of NaN along time
     nans_t = _dim_nan_count(nan_mask, dim=0, delta=deltas[0], dim_len=dim_lengths[0])
 
-    # Number of NaN along X x T
-    nans_xt = _dim_nan_count(nans_t, dim=1, delta=deltas[1], dim_len=dim_lengths[1])
+    # Number of NaN along Y x T
+    nans_yt = _dim_nan_count(nans_t, dim=1, delta=deltas[1], dim_len=dim_lengths[1])
 
-    # Number of NaN in the datacube (Y x X x T)
-    return _dim_nan_count(nans_xt, dim=2, delta=deltas[2], dim_len=dim_lengths[2])
+    # Number of NaN in the datacube (T x Y x X)
+    return _dim_nan_count(nans_yt, dim=2, delta=deltas[2], dim_len=dim_lengths[2])
 
 
 def _process_chunk(
     time_range: tuple[int, int],
     t_start_idx: int,
-    data: zarr.Array,
+    zarr_path: str,
+    data_var: str,
     max_nan: int,
     deltas: tuple[int, int, int],
     steps: tuple[int, int, int],
@@ -189,33 +189,46 @@ def _process_chunk(
     """Process a single time chunk and return valid datacube indices.
 
     Args:
-        time_range: Start and end indices of the chunk.
-        t_start_idx: Index offset corresponding to start_date.
-        data: Zarr array.
+        time_range: Start and end indices of the chunk (relative to t_start_idx).
+        t_start_idx: Absolute zarr time index corresponding to start_date.
+        zarr_path: Path to the Zarr dataset.  The store is opened inside each
+            worker so that no open file handles are pickled across process
+            boundaries.
+        data_var: Name of the data variable to load from the Zarr store.
         max_nan: Maximum number of NaN in each datacube.
-        deltas: Datacube dimensions (Dt, w, h).
-        steps: Step sizes (step_T, step_X, step_Y).
+        deltas: Datacube dimensions (Dt, h, w) — time depth, height, width.
+        steps: Step sizes (step_T, step_Y, step_X).
         valid_starts_gap: Valid starting time indices without gaps.
 
     Returns:
-        Tuple of (t_indices, x_indices, y_indices).
+        Tuple of (t_indices, y_indices, x_indices).
     """
     start_t, end_t = time_range
 
-    # Load chunk from Zarr (T, X, Y)
-    chunk = data[start_t + t_start_idx : end_t + t_start_idx, :, :]
-    dim_lengths = chunk.shape
+    # Open the store inside each worker so the xarray Dataset is never pickled
+    # across process boundaries (open file handles are not safely picklable).
+    # .transpose("time", "y", "x") enforces canonical dimension order so that
+    # np.where on the valid_mask below always unpacks as (t, y, x) — no
+    # reliance on the on-disk storage order of the Zarr array.
+    ds_worker = xr.open_zarr(zarr_path)
+    subset_arr = (
+        ds_worker[data_var]
+        .isel(time=slice(start_t + t_start_idx, end_t + t_start_idx))
+        .transpose("time", "y", "x")
+        .values
+    )
+    dim_lengths = subset_arr.shape
 
     # Compute NaN counts
-    nans_cube_chunk = _datacube_nan_count(chunk, deltas, dim_lengths)
-    del chunk
+    nans_cube_chunk = _datacube_nan_count(subset_arr, deltas, dim_lengths)
+    del subset_arr
 
     # Apply threshold mask
     valid_mask = nans_cube_chunk <= max_nan
     del nans_cube_chunk
 
-    # Get indices (relative to chunk)
-    idx_t_rel, idx_x, idx_y = np.where(valid_mask)
+    # valid_mask has shape (T, Y, X) — guaranteed by the .transpose() above.
+    idx_t_rel, idx_y, idx_x = np.where(valid_mask)
     del valid_mask
 
     # Cast to int32
@@ -232,8 +245,8 @@ def _process_chunk(
     idx_x = idx_x[time_mask]
     idx_y = idx_y[time_mask]
 
-    # Filter by step size
-    stride_mask = (idx_t % steps[0] == 0) & (idx_x % steps[1] == 0) & (idx_y % steps[2] == 0)
+    # Filter by step size.  steps = (step_T, step_Y, step_X) matching (T, Y, X).
+    stride_mask = (idx_t % steps[0] == 0) & (idx_y % steps[1] == 0) & (idx_x % steps[2] == 0)
     idx_t = idx_t[stride_mask]
     idx_x = idx_x[stride_mask]
     idx_y = idx_y[stride_mask]
@@ -282,14 +295,26 @@ def run(args: argparse.Namespace) -> int:
     # Load dataset
     logger.info(f"Opening Zarr dataset: {args.zarr_path}")
     try:
-        zg = zarr.open(args.zarr_path, mode="r")
-        data = zg[args.data_var]
         # Use xarray to properly decode CF-convention time coordinates
-        # (e.g. "minutes since 2001-01-01") instead of raw zarr integers
+        # (e.g. "minutes since 2001-01-01") instead of raw zarr integers.
         ds = xr.open_zarr(args.zarr_path)
         time_array_full = pd.DatetimeIndex(ds[args.time_var].values)
 
-        logger.info(f"Full dataset shape: T={data.shape[0]}, X={data.shape[1]}, Y={data.shape[2]}")
+        # Belt-and-suspenders: verify the data variable has the expected
+        # dimension order before any work is done.  _process_chunk calls
+        # .transpose("time", "y", "x") to enforce this order, but if the
+        # variable uses different dimension names the transpose will raise a
+        # confusing ValueError deep inside a worker process.
+        da = ds[args.data_var]
+        if list(da.dims) != ["time", "y", "x"]:
+            logger.error(
+                "Expected variable {!r} to have dimensions ['time', 'y', 'x'], "
+                "got {}. Cannot guarantee correct x/y axis assignment in output CSV.",
+                args.data_var, list(da.dims),
+            )
+            return 1
+
+        logger.info(f"Full dataset shape: T={da.sizes['time']}, Y={da.sizes['y']}, X={da.sizes['x']}")
         logger.info(f"Time range: {time_array_full[0]} to {time_array_full[-1]}")
     except Exception as e:
         logger.error(f"Error loading Zarr dataset: {e}")
@@ -310,11 +335,11 @@ def run(args: argparse.Namespace) -> int:
     t_end_idx = valid_indices[-1] + 1
 
     size_T = t_end_idx - t_start_idx
-    size_X = data.shape[1]
-    size_Y = data.shape[2]
+    size_Y = ds.sizes["y"]
+    size_X = ds.sizes["x"]
     time_array = time_array_full[t_start_idx:t_end_idx]
 
-    logger.info(f"Filtered dataset shape: T={size_T}, X={size_X}, Y={size_Y}")
+    logger.info(f"Filtered dataset shape: T={size_T}, Y={size_Y}, X={size_X}")
     logger.info(f"Filtered time range: {time_array[0]} to {time_array[-1]}")
 
     max_t = size_T - Dt + 1
@@ -357,10 +382,11 @@ def run(args: argparse.Namespace) -> int:
     process_chunk_partial = partial(
         _process_chunk,
         t_start_idx=t_start_idx,
-        data=data,
+        zarr_path=args.zarr_path,
+        data_var=args.data_var,
         max_nan=max_nan,
-        deltas=(Dt, w, h),
-        steps=(step_T, step_X, step_Y),
+        deltas=(Dt, h, w),
+        steps=(step_T, step_Y, step_X),
         valid_starts_gap=valid_starts_gap,
     )
 
@@ -371,13 +397,25 @@ def run(args: argparse.Namespace) -> int:
     writer_thread.start()
 
     # Process chunks in parallel
+    # Log progress every ~5 % of chunks so the SLURM log shows how far through
+    # the dataset we are even when tqdm output is not flushed.
+    log_interval = max(1, len(t_starts) // 20)
     with Pool(n_workers) as pool:
-        for hits in tqdm(
+        for chunk_idx, hits in enumerate(tqdm(
             pool.imap(process_chunk_partial, t_pairs, chunksize=1),
             total=len(t_starts),
             desc="Processing time chunks",
-        ):
+        )):
             output_queue.put(hits)
+            if chunk_idx % log_interval == 0:
+                # Absolute zarr index of the first timestep in this chunk.
+                abs_t = t_start_idx + int(t_pairs[chunk_idx, 0])
+                current_time = time_array_full[abs_t]
+                pct = 100.0 * chunk_idx / len(t_starts)
+                logger.info(
+                    "Progress: chunk {}/{} ({:.1f}%) — current time {}",
+                    chunk_idx, len(t_starts), pct, current_time,
+                )
 
     # Signal writer thread to stop
     output_queue.put(None)
