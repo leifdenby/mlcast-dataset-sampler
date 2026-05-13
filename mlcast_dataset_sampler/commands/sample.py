@@ -302,8 +302,10 @@ def run(args: argparse.Namespace) -> int:
     chunksize = 16000
     pool_chunksize = max(1, chunksize // args.workers)
 
+    total_rows = sum(1 for _ in open(args.csv_path)) - 1
+
     with Pool(args.workers) as pool:
-        pbar = tqdm(desc="Processing datacubes")
+        pbar = tqdm(desc="Processing datacubes", total=total_rows)
 
         for chunk in pd.read_csv(
             args.csv_path,
