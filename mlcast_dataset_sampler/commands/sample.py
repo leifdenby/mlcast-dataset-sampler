@@ -68,6 +68,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Number of parallel workers (default: 8).",
     )
     parser.add_argument(
+        "--chunksize",
+        type=int,
+        default=16000,
+        help="CSV chunk size (rows per delayed task). Smaller = more progress bar updates (default: 16000).",
+    )
+    parser.add_argument(
         "--n-samples",
         type=int,
         default=1,
@@ -275,7 +281,7 @@ def run(args: argparse.Namespace) -> int:
     logger.info(f"Saved run metadata to {metadata_filename}")
 
     # Stream CSV in chunks, one delayed task per chunk
-    chunksize = 16000
+    chunksize = args.chunksize
     chunk_sizes: dict[str, int] = {}
     delayed_tasks = []
     for chunk in pd.read_csv(
