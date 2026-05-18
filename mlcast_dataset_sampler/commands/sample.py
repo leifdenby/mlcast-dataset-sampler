@@ -10,13 +10,15 @@ import argparse
 import json
 import os
 import time
+from functools import partial
+from multiprocessing import Pool
+from queue import Queue
+from threading import Thread
 from typing import TYPE_CHECKING
 
-import dask
 import numpy as np
 import pandas as pd
 import zarr
-from dask.callbacks import Callback
 from loguru import logger
 from tqdm import tqdm
 
@@ -71,7 +73,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--chunksize",
         type=int,
         default=16000,
-        help="CSV chunk size (rows per delayed task). Smaller = more progress bar updates (default: 16000).",
+        help="CSV chunk size (rows per batch sent to workers). Smaller = more progress bar updates (default: 16000).",
     )
     parser.add_argument(
         "--n-samples",
@@ -212,6 +214,31 @@ def _process_chunk(
     return hits
 
 
+def _file_writer(output_queue: Queue, filename: str, batch_size: int = 1000) -> None:
+    """Write results to file from queue in a dedicated thread."""
+    with open(filename, "w") as f:
+        f.write("t,x,y\n")
+        batch = []
+
+        while True:
+            item = output_queue.get()
+
+            if item is None:  # Sentinel to stop
+                for t, x, y in batch:
+                    f.write(f"{t},{x},{y}\n")
+                break
+
+            batch.extend(item)
+
+            if len(batch) >= batch_size:
+                for t, x, y in batch:
+                    f.write(f"{t},{x},{y}\n")
+                f.flush()
+                batch = []
+
+    logger.info(f"Results saved to {filename}")
+
+
 def run(args: argparse.Namespace) -> int:
     """Execute the sample command."""
     start_time = time.time()
@@ -280,63 +307,57 @@ def run(args: argparse.Namespace) -> int:
         json.dump(metadata, f, indent=2)
     logger.info(f"Saved run metadata to {metadata_filename}")
 
-    # Stream CSV in chunks, one delayed task per chunk
+    # Count total rows for the progress bar
+    total_rows = sum(1 for _ in open(args.csv_path)) - 1
+
+    # Start writer thread
+    output_queue: Queue = Queue(maxsize=100)
+    writer_thread = Thread(target=_file_writer, args=(output_queue, output_file, 1000))
+    writer_thread.daemon = False
+    writer_thread.start()
+
+    # Create partial function
+    process_datacube_partial = partial(
+        _process_datacube,
+        data=data,
+        n_samples=args.n_samples,
+        seed=args.seed,
+        scale=args.scale,
+        q_min=args.q_min,
+        mean_weight=args.mean_weight,
+        Dt=Dt,
+        w=w,
+        h=h,
+    )
+
     chunksize = args.chunksize
-    chunk_sizes: dict[str, int] = {}
-    delayed_tasks = []
-    for chunk in pd.read_csv(
-        args.csv_path,
-        usecols=["t", "x", "y"],
-        dtype={"t": "int32", "x": "int32", "y": "int32"},
-        engine="c",
-        chunksize=chunksize,
-    ):
-        task = dask.delayed(_process_chunk)(
-            chunk.values,
-            data=data,
-            n_samples=args.n_samples,
-            seed=args.seed,
-            scale=args.scale,
-            q_min=args.q_min,
-            mean_weight=args.mean_weight,
-            Dt=Dt,
-            w=w,
-            h=h,
-        )
-        chunk_sizes[task.key] = len(chunk)
-        delayed_tasks.append(task)
+    pool_chunksize = max(1, chunksize // args.workers)
 
-    total_datacubes = sum(chunk_sizes.values())
-    logger.info("Processing {} chunks ({} datacubes) with Dask ({} workers)", len(delayed_tasks), total_datacubes, args.workers)
+    with Pool(args.workers) as pool:
+        pbar = tqdm(total=total_rows, desc="Processing datacubes", unit="cube")
 
-    pbar = tqdm(total=total_datacubes, desc="Processing datacubes", unit="cube")
+        for chunk in pd.read_csv(
+            args.csv_path,
+            usecols=["t", "x", "y"],
+            dtype={"t": "int32", "x": "int32", "y": "int32"},
+            engine="c",
+            chunksize=chunksize,
+        ):
+            for hits in pool.imap(
+                process_datacube_partial,
+                chunk.values,
+                chunksize=pool_chunksize,
+            ):
+                if hits:
+                    output_queue.put(hits)
+                pbar.update(1)
 
-    class _DatacubeProgress(Callback):
-        def posttask(self, key, result, dsk):
-            size = chunk_sizes.get(key)
-            if size is not None:
-                pbar.update(size)
+        pbar.close()
 
-    with _DatacubeProgress():
-        chunk_results = dask.compute(
-            *delayed_tasks,
-            scheduler="processes",
-            num_workers=args.workers,
-        )
-    pbar.close()
-
-    # Flatten and write
-    with open(output_file, "w") as f:
-        f.write("t,x,y\n")
-        n_accepted = 0
-        for chunk_hits in chunk_results:
-            for t, x, y in chunk_hits:
-                f.write(f"{t},{x},{y}\n")
-                n_accepted += 1
+    # Signal writer thread to stop
+    output_queue.put(None)
+    writer_thread.join()
 
     elapsed = time.time() - start_time
-    logger.success(
-        "Sampling completed in {:.1f}s — accepted {} datacubes",
-        elapsed, n_accepted,
-    )
+    logger.success(f"Sampling completed in {elapsed:.1f}s")
     return 0
